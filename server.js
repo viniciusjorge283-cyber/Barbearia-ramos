@@ -1213,8 +1213,8 @@ const LOGO_JPG = Buffer.from(
 
 const PORT = process.env.PORT || 3000;
 const DATA_FILE = path.join(process.env.DATA_DIR || path.join(__dirname, 'data'), 'db.json');
-const TURSO_URL = (process.env.TURSO_DATABASE_URL || '').replace(/^libsql:\/\//, 'https://');
-const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
+const TURSO_URL = (process.env.TURSO_DATABASE_URL || '').trim().replace(/^libsql:\/\//, 'https://').replace(/\/$/, '');
+const TURSO_TOKEN = (process.env.TURSO_AUTH_TOKEN || '').trim();
 
 const DEFAULT_SERVICES = [
   { id: 'corte', name: 'Corte', price: 40, group: 'Serviços' },
@@ -1241,13 +1241,18 @@ function defaultState() {
 async function tursoExec(sql, args = []) {
   const res = await fetch(TURSO_URL + '/v2/pipeline', {
     method: 'POST',
+    signal: AbortSignal.timeout(10000),
     headers: { Authorization: 'Bearer ' + TURSO_TOKEN, 'Content-Type': 'application/json' },
     body: JSON.stringify({ requests: [
       { type: 'execute', stmt: { sql, args: args.map(a => ({ type: 'text', value: String(a) })) } },
       { type: 'close' },
     ] }),
   });
-  if (!res.ok) throw new Error('Turso HTTP ' + res.status);
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 200);
+    console.error('Turso HTTP ' + res.status + ': ' + detail);
+    throw new Error('Turso HTTP ' + res.status);
+  }
   const data = await res.json();
   const r = data.results && data.results[0];
   if (!r || r.type === 'error') throw new Error('Turso: ' + JSON.stringify(r && r.error));
@@ -1256,10 +1261,15 @@ async function tursoExec(sql, args = []) {
 let tursoReady = false;
 async function loadState() {
   if (TURSO_URL && TURSO_TOKEN) {
-    if (!tursoReady) { await tursoExec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)'); tursoReady = true; }
-    const r = await tursoExec("SELECT v FROM kv WHERE k = 'state'");
-    if (r.rows && r.rows.length) return JSON.parse(r.rows[0][0].value);
-    return defaultState();
+    try {
+      if (!tursoReady) { await tursoExec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)'); tursoReady = true; }
+      const r = await tursoExec("SELECT v FROM kv WHERE k = 'state'");
+      if (r.rows && r.rows.length) return JSON.parse(r.rows[0][0].value);
+      return defaultState();
+    } catch (e) {
+      tursoReady = false; // tenta de novo na proxima chamada; erro sobe e vira 500, sem derrubar o site
+      throw e;
+    }
   }
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { return defaultState(); }
 }
@@ -1456,17 +1466,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/public' && req.method === 'GET') {
-      return withState(state => send(res, 200, {
+      return await withState(state => send(res, 200, {
         services: state.services, settings: state.settings, hasPassword: !!state.passwordHash,
       }));
     }
     if (p === '/api/slots' && req.method === 'GET') {
       const date = url.searchParams.get('date') || '';
-      return withState(state => send(res, 200, { date, slots: slotsFor(state, date) }));
+      return await withState(state => send(res, 200, { date, slots: slotsFor(state, date) }));
     }
     if (p === '/api/book' && req.method === 'POST') {
       const body = await readBody(req);
-      return withState(state => {
+      return await withState(state => {
         const service = state.services.find(s => s.id === body.serviceId);
         const name = String(body.name || '').trim();
         const whatsapp = String(body.whatsapp || '').replace(/\D/g, '');
@@ -1493,7 +1503,7 @@ const server = http.createServer(async (req, res) => {
     // ----- área do barbeiro -----
     if (p === '/api/barber/setup' && req.method === 'POST') {
       const body = await readBody(req);
-      return withState(state => {
+      return await withState(state => {
         if (state.passwordHash) return send(res, 409, { error: 'A senha já foi criada. Faça login.' });
         if (String(body.password || '').length < 4) return send(res, 400, { error: 'Senha muito curta (mínimo 4).' });
         state.passwordHash = hashPassword(body.password);
@@ -1506,7 +1516,7 @@ const server = http.createServer(async (req, res) => {
       const ip = req.socket.remoteAddress || '?';
       const tries = loginTries.get(ip) || { n: 0, until: 0 };
       if (Date.now() < tries.until) return send(res, 429, { error: 'Muitas tentativas. Espere 5 minutos.' });
-      return withState(state => {
+      return await withState(state => {
         if (!checkPassword(String(body.password || ''), state.passwordHash)) {
           tries.n++; if (tries.n >= 5) { tries.until = Date.now() + 5 * 60000; tries.n = 0; }
           loginTries.set(ip, tries);
@@ -1518,7 +1528,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p.startsWith('/api/barber/')) {
       const body = req.method === 'POST' ? await readBody(req) : {};
-      return withState(state => {
+      return await withState(state => {
         if (!isBarber(req, state)) return send(res, 401, { error: 'Faça login na área do barbeiro.' });
         if (p === '/api/barber/agenda') {
           const date = url.searchParams.get('date') || new Date().toISOString().slice(0, 10);
@@ -1708,12 +1718,15 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// senha inicial opcional por variável de ambiente
-(async () => {
-  if (process.env.BARBER_PASSWORD) {
-    await withState(state => {
-      if (!state.passwordHash) { state.passwordHash = hashPassword(process.env.BARBER_PASSWORD); return { save: true }; }
-    });
-  }
-  server.listen(PORT, () => console.log('Barbearia Ramos no ar na porta ' + PORT + (TURSO_URL ? ' (banco Turso)' : ' (banco local)')));
-})();
+// nunca derrubar o processo por erro solto (Render free: crash = 502 pra todo mundo)
+process.on('unhandledRejection', e => console.error('unhandledRejection:', e));
+process.on('uncaughtException', e => console.error('uncaughtException:', e));
+
+server.listen(PORT, () => console.log('Barbearia Ramos no ar na porta ' + PORT + (TURSO_URL ? ' (banco Turso)' : ' (banco local)')));
+
+// senha inicial opcional por variável de ambiente (depois do listen, sem bloquear)
+if (process.env.BARBER_PASSWORD) {
+  withState(state => {
+    if (!state.passwordHash) { state.passwordHash = hashPassword(process.env.BARBER_PASSWORD); return { save: true }; }
+  }).catch(e => console.error('BARBER_PASSWORD inicial:', e.message));
+}
